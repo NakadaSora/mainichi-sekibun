@@ -254,7 +254,7 @@ dialog .btn { width: 100%; margin-top: 24px; }
   <fieldset><legend>1日の問題数</legend><div class="opts" id="o-n"></div></fieldset>
   <fieldset><legend>レベル</legend><div class="opts" id="o-lv"></div></fieldset>
   <fieldset><legend>分野</legend><div class="opts" id="o-tp"></div></fieldset>
-  <p class="tip">まだ習っていない分野は外しておけます。</p>
+  <p class="tip">まだ習っていない分野は外しておけます。変えた設定は，今日の問題にもすぐ反映されます（採点した問題は残ります）。</p>
 </dialog>
 <div class="toast" id="toast" role="status" hidden></div>
 <div id="print" aria-hidden="true"></div>
@@ -2108,8 +2108,9 @@ function history() {
     });
   return st;
 }
-function pickItems({ n, levels, topics }, seed) {
-  const g = rng(seed), st = history(), used = new Set(), out = [];
+/* keep：同じセットに残す問題。それと重ならないように、足りない分だけを選んで返す */
+function pickItems({ n, levels, topics }, seed, keep = []) {
+  const g = rng(seed), st = history(), used = new Set(keep.map((it) => it.t)), out = [...keep];
   let pool = PROBLEMS.filter((p) => levels.includes(p.lv) && topics.includes(p.topic));
   if (!pool.length) pool = PROBLEMS.filter((p) => topics.includes(p.topic));
   /* 前回と同じ式、同じセットの中の同じ式は避けて数字を選び直す */
@@ -2123,9 +2124,9 @@ function pickItems({ n, levels, topics }, seed) {
   };
   /* 1. △と×の復習を先に入れる（全体の6割まで） */
   pool
-    .filter((p) => WAIT[st[p.id]?.last] && st[p.id].due <= today)
+    .filter((p) => WAIT[st[p.id]?.last] && st[p.id].due <= today && !used.has(p.id))
     .sort((a, b) => (st[b.id].last === 'x') - (st[a.id].last === 'x') || (st[a.id].due < st[b.id].due ? -1 : 1))
-    .slice(0, Math.ceil(n * 0.6))
+    .slice(0, Math.max(0, Math.min(Math.ceil(n * 0.6) - keep.filter((it) => it.re).length, n - keep.length)))
     .forEach((p) => add(p, st[p.id].last));
   /* 2. 残りはレベルのバランスをとりながら、分野が散らばるように選ぶ */
   const cycle = [1, 2, 2, 1, 3].filter((l) => levels.includes(l));
@@ -2147,7 +2148,7 @@ function pickItems({ n, levels, topics }, seed) {
     while (k < c.length - 1 && (r -= w[k]) > 0) k++;
     add(c[k]);
   }
-  return out.sort((a, b) => BY_ID[a.t].lv - BY_ID[b.t].lv);
+  return out.slice(keep.length).sort((a, b) => BY_ID[a.t].lv - BY_ID[b.t].lv);
 }
 const todays = () => store.sets.filter((s) => s.date === today);
 const untouched = (s) => s && !s.printed && !s.marks.some(Boolean);
@@ -2173,6 +2174,46 @@ function pushSet(kind, topic) {
   }
   save();
   show(store.sets.length - 1);
+}
+
+/* 設定を変えたら、今日の問題にもすぐ反映する。採点した問題と記録は残し、まだの問題だけ入れかえる */
+function refill(s) {
+  const n = store.cfg.n, kept = s.items.map((it, i) => ({ it, m: s.marks[i], i })).filter((x) => x.m);
+  const fresh = pickItems(store.cfg, hash(today + '#' + Math.random()), kept.map((x) => x.it));
+  const total = Math.max(n, kept.length), items = Array(total).fill(null), marks = Array(total).fill(null);
+  for (const x of kept) {
+    const k = x.i < total ? x.i : items.indexOf(null);
+    items[k] = x.it;
+    marks[k] = x.m;
+  }
+  s.items = items.map((it) => it || fresh.shift());
+  s.marks = marks;
+  return kept.length;
+}
+function applyConf() {
+  const here = set(), hit = [];
+  let msg = '新しい設定で問題を作りました';
+  for (const s of todays().filter((x) => !x.topic && x.kind !== 'paper' && x.marks.some((m) => !m))) {
+    if (s.printed) {
+      /* 印刷した紙と画面がずれないように、印刷した分は別に残す */
+      const x = newSet(s.kind);
+      s.kind = 'paper';
+      store.sets.push(x);
+      hit.push(x);
+      msg = '新しい設定で作りました。印刷した問題も残っています';
+    } else {
+      if (refill(s)) msg = '採点前の問題を新しい設定で作り直しました';
+      hit.push(s);
+    }
+  }
+  if (!hit.length) {
+    hit.push(newSet('more'));
+    store.sets.push(hit[0]);
+    msg = '新しい設定で問題を追加しました';
+  }
+  save();
+  show(store.sets.indexOf(hit.includes(here) ? here : hit[hit.length - 1]));
+  toast(msg);
 }
 
 /* ---- 赤ペン ---- */
@@ -2215,7 +2256,7 @@ function title(s) {
   const n = s.items.length;
   if (s.topic) return `${TOPICS[s.topic]}の特訓`;
   if (s.kind === 'more') return `追加の${n}問`;
-  if (s.date === today) return `今日の${n}問`;
+  if (s.date === today) return `${s.kind === 'paper' ? '印刷した' : '今日の'}${n}問`;
   const d = toDate(s.date);
   return `${d.getMonth() + 1}/${d.getDate()}の${n}問`;
 }
@@ -2388,7 +2429,8 @@ function forms() {
       : '次の画面で，送信先（またはPDFボタン）から「PDFに保存」を選びます。そのまま印刷もできます。';
   $('#line').hidden = !IN_LINE;
 }
-let dirty = false;
+const confKey = () => JSON.stringify([store.cfg.n, store.cfg.levels, store.cfg.topics]);
+let before = confKey();
 $('#conf').addEventListener('change', (e) => {
   const c = store.cfg, el = e.target;
   const on = (name) => $$(`input[name=${name}]:checked`).map((x) => x.value);
@@ -2396,16 +2438,19 @@ $('#conf').addEventListener('change', (e) => {
   c.n = +on('n')[0];
   c.levels = on('lv').map(Number);
   c.topics = on('tp');
-  dirty = true;
   save();
 });
-$('#conf').addEventListener('close', () => {
-  if (!dirty) return;
-  dirty = false;
-  const last = store.sets[store.sets.length - 1];
-  if (last?.date === today && untouched(last) && !last.topic) { pushSet('redo'); toast('新しい設定で問題を作りました'); }
-  else { goal(false); toast('次のセットから新しい設定になります'); }
-});
+/* close イベントは遅れて届くことがあるので、閉じる操作からも直接呼ぶ */
+function confDone() {
+  if (confKey() === before) return;
+  before = confKey();
+  applyConf();
+}
+function closeDialog(el) {
+  el.close();
+  if (el.id === 'conf') confDone();
+}
+$('#conf').addEventListener('close', confDone);
 $('#pdf').addEventListener('change', (e) => { store.cfg[e.target.name] = e.target.value; save(); });
 
 let timer;
@@ -2421,7 +2466,7 @@ const top0 = () => scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-mot
 /* ---- 操作 ---- */
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button');
-  if (e.target.tagName === 'DIALOG') return e.target.close();
+  if (e.target.tagName === 'DIALOG') return closeDialog(e.target);
   if (!b) return;
   const d = b.dataset, cd = b.closest('.card');
   if (d.open) {
@@ -2450,9 +2495,9 @@ document.addEventListener('click', (e) => {
   else if (b.id === 'more') { pushSet('more'); top0(); }
   else if (b.id === 'back') { show(store.sets.length - 1); top0(); }
   else if (b.id === 'open-pdf') { forms(); $('#pdf').showModal(); }
-  else if (b.id === 'open-conf') { forms(); $('#conf').showModal(); }
+  else if (b.id === 'open-conf') { before = confKey(); forms(); $('#conf').showModal(); }
   else if (b.id === 'go-print') printNow();
-  else if (b.classList.contains('close')) b.closest('dialog').close();
+  else if (b.classList.contains('close')) closeDialog(b.closest('dialog'));
 });
 let w0 = innerWidth;
 addEventListener('resize', () => { if (innerWidth !== w0) { w0 = innerWidth; fit(); } });
