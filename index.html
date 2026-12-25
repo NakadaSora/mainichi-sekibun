@@ -2079,7 +2079,7 @@ const jpDate = (s) => { const d = toDate(s); return `${d.getMonth() + 1}月${d.g
 let today = ymd(new Date());
 
 /* 保存。使えないブラウザでも、その場では動く */
-const store = { cfg: { n: 5, levels: [1, 2, 3], topics: ALL_TOPICS, print: 'both', space: '5' }, sets: [] };
+const store = { cfg: { n: 5, levels: [1], topics: ALL_TOPICS, print: 'both', space: '5' }, sets: [] };
 try {
   const s = JSON.parse(localStorage.getItem(KEY));
   if (s) {
@@ -2138,8 +2138,8 @@ function pickItems({ n, levels, topics }, seed) {
     const w = c.map((p) => {
       const h = st[p.id];
       let v = h ? 1 : 1.6;
-      if (h?.last === 'o' && today < h.due) v *= 0.08;
-      if (h?.seen >= addDays(today, -2)) v *= 0.15;
+      if (h?.due > today) v *= 0.08;
+      if (h?.seen >= addDays(today, -2)) v *= 0.05;
       if (out.some((o) => BY_ID[o.t].topic === p.topic)) v *= 0.12;
       return v;
     });
